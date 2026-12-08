@@ -87,6 +87,12 @@ config SONY
 		help
 		  Say Y if your device uses Samsung Exynos7580 SoC
 
+	config EXYNOS_7870
+		bool "Support for Exynos 7870"
+		select EXYNOS
+		help
+		  Say Y if your device uses Samsung Exynos7870 SoC
+
 	config EXYNOS_7885
 		bool "Support for Exynos 7885"
 		select EXYNOS
@@ -201,6 +207,12 @@ config SONY
 		help
 		  Say Y if your device uses MediaTek MT8163 SoC
 
+	config MT8188
+		bool "Support for MediaTek MT8188"
+		select MEDIATEK
+		help
+		  Say Y if your device uses MediaTek MT8188 SoC
+
 	config QC32_8916
 		bool "Support for QUALCOMM MSM8916"
 		select QUALCOMM
@@ -227,6 +239,12 @@ config SONY
 
 	config SM7325
 		bool "Support for QUALCOMM SM7325"
+		select QUALCOMM
+		help
+		 Say Y if your device uses this Qualcomm SoC
+
+	config SM7750
+		bool "Support for QUALCOMM SM7750"
 		select QUALCOMM
 		help
 		 Say Y if your device uses this Qualcomm SoC
@@ -269,6 +287,12 @@ config SONY
 		help
 		  Say Y if you are using the generic QEMU emulation
 		  platform target - virt.
+
+	config MSM8953
+		bool "Support for Qualcomm MSM8953"
+		select QUALCOMM
+		help
+		  Say Y if your device uses Qualcomm MSM8953
 
 	config MSM8998
 		bool "Support for Qualcomm Snapdragon 835"
