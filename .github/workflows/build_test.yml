@@ -31,7 +31,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential cpio flex gcc-aarch64-linux-gnu libncurses-dev p7zip-full python3
+            bc bison build-essential cpio flex gcc-aarch64-linux-gnu libncurses-dev p7zip-full python3 lz4 zstd
 
       - name: Extract and validate repository kernel and DTB
         run: |
@@ -45,26 +45,101 @@ jobs:
 
           python3 - "$RUNNER_TEMP/unpacked-kernel" <<'PY'
           from pathlib import Path
+          import gzip
+          import lzma
           import shutil
+          import struct
+          import subprocess
           import sys
 
           extracted = Path(sys.argv[1])
-          images = []
+          candidates = []
+
+          def arm64_image(path):
+              size = path.stat().st_size
+              if size < 0x3c:
+                  return None
+              with path.open("rb") as f:
+                  f.seek(0x38)
+                  if f.read(4) == b"ARM\\x64":
+                      return path
+              return None
+
+          def add_file(path, label):
+              found = arm64_image(path)
+              if found:
+                  candidates.append((found, label))
+
           for path in extracted.rglob("*"):
-              if not path.is_file() or path.stat().st_size < 0x3c:
+              if not path.is_file():
                   continue
-              with path.open("rb") as image:
-                  image.seek(0x38)
-                  if image.read(4) == b"ARM\\x64":
-                      images.append(path)
-          if len(images) != 1:
-              raise SystemExit(f"Expected exactly one raw arm64 Linux Image in Image.7z; found {len(images)}")
-          shutil.copyfile(images[0], "blob/Image")
+              print(f"Found archive payload: {path.relative_to(extracted)} ({path.stat().st_size} bytes)")
+
+              with path.open("rb") as f:
+                  head = f.read(64)
+
+              if head.startswith(b"\\x1f\\x8b"):
+                  out = path.with_name(path.name + ".decompressed")
+                  try:
+                      with gzip.open(path, "rb") as src, out.open("wb") as dst:
+                          shutil.copyfileobj(src, dst)
+                      add_file(out, f"gzip decompression of {path.name}")
+                  except Exception as exc:
+                      print(f"Could not decompress {path}: {exc}")
+              elif head.startswith(b"\\xfd7zXZ\\x00"):
+                  out = path.with_name(path.name + ".decompressed")
+                  try:
+                      with lzma.open(path, "rb") as src, out.open("wb") as dst:
+                          shutil.copyfileobj(src, dst)
+                      add_file(out, f"xz decompression of {path.name}")
+                  except Exception as exc:
+                      print(f"Could not decompress {path}: {exc}")
+              elif head.startswith(b"\\x28\\xb5\\x2f\\xfd") or path.suffix.lower() == ".lz4":
+                  out = path.with_name(path.name + ".decompressed")
+                  try:
+                      subprocess.run(["lz4", "-d", "-f", str(path), str(out)], check=True)
+                      add_file(out, f"lz4 decompression of {path.name}")
+                  except subprocess.CalledProcessError as exc:
+                      print(f"Could not decompress {path}: {exc}")
+              elif head.startswith(b"\\x28\\xb5\\x2f") or path.suffix.lower() == ".zst":
+                  out = path.with_name(path.name + ".decompressed")
+                  try:
+                      subprocess.run(["zstd", "-d", "-f", str(path), "-o", str(out)], check=True)
+                      add_file(out, f"zstd decompression of {path.name}")
+                  except subprocess.CalledProcessError as exc:
+                      print(f"Could not decompress {path}: {exc}")
+
+              add_file(path, f"direct file {path.name}")
+
+              # Android boot/vendor boot: kernel size and page offset from the
+              # standard header, followed by extraction of the embedded raw Image.
+              if head.startswith(b"ANDROID!") and path.stat().st_size >= 64:
+                  data = path.read_bytes()
+                  kernel_size = struct.unpack_from("<I", data, 8)[0]
+                  page_size = struct.unpack_from("<I", data, 36)[0]
+                  header_version = struct.unpack_from("<I", data, 40)[0]
+                  candidates_for_header = []
+                  if page_size >= 512:
+                      candidates_for_header.append(page_size)
+                  candidates_for_header.extend((2048, 4096))
+                  for kernel_offset in dict.fromkeys(candidates_for_header):
+                      kernel = data[kernel_offset:kernel_offset + kernel_size]
+                      if len(kernel) >= 0x3c and kernel[0x38:0x3c] == b"ARM\\x64":
+                          out = path.with_name(path.name + ".kernel")
+                          out.write_bytes(kernel)
+                          candidates.append((out, f"kernel from Android boot image {path.name}"))
+                          break
+
+          if len(candidates) != 1:
+              raise SystemExit(
+                  f"Expected exactly one raw arm64 Linux Image in Image.7z; found {len(candidates)}"
+              )
+          shutil.copyfile(candidates[0][0], "blob/Image")
 
           dtb = Path("blob/dtb").read_bytes()
           if len(dtb) < 40 or dtb[:4] != bytes.fromhex("d00dfeed"):
               raise SystemExit("sm8450-samsung-gts8wifi.dtb is not a flattened device tree (missing FDT magic)")
-          print(f"Using kernel {images[0]} ({images[0].stat().st_size} bytes) and gts8wifi DTB ({len(dtb)} bytes)")
+          print(f"Using kernel {candidates[0][0]} ({candidates[0][0].stat().st_size} bytes) via {candidates[0][1]} and gts8wifi DTB ({len(dtb)} bytes)")
           PY
 
       - name: Build a minimal ARM64 diagnostic initramfs
@@ -130,8 +205,6 @@ jobs:
           fi
 
           git clone --depth 1 https://android.googlesource.com/platform/system/tools/mkbootimg mkbootimg-src
-          # uniLoader embeds the real kernel, DTB, and diagnostic ramdisk. The
-          # outer Android boot image carries uniLoader as its kernel.
           : > empty-ramdisk
           python3 mkbootimg-src/mkbootimg.py \
             --kernel uniLoader \
