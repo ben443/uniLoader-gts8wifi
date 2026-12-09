@@ -1,1 +1,61 @@
-placeholder
+name: Build Galaxy Tab S8 Wi-Fi (gts8wifi / SM8450)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential flex gcc-aarch64-linux-gnu libncurses-dev
+
+      # This repository does not include real kernel, ramdisk, or DTB payloads.
+      # These placeholders let CI compile the loader, but the result is NOT
+      # suitable for booting or flashing on a device.
+      - name: Create placeholder payloads for build validation
+        run: |
+          mkdir -p blob
+          dd if=/dev/zero of=blob/Image bs=1M count=1 status=none
+          dd if=/dev/zero of=blob/ramdisk bs=1M count=1 status=none
+          dd if=/dev/zero of=blob/dtb bs=1M count=1 status=none
+
+      - name: Configure gts8wifi
+        run: make ARCH=aarch64 CROSS_COMPILE=aarch64-linux-gnu- gts8wifi_defconfig
+
+      - name: Build uniLoader
+        run: make ARCH=aarch64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)"
+
+      - name: Collect build outputs
+        run: |
+          mkdir -p build-artifacts
+          cp uniLoader build-artifacts/
+          if [ -f uniLoader.gz ]; then cp uniLoader.gz build-artifacts/; fi
+          cat > build-artifacts/README.txt <<'EOF'
+          Build target: Samsung Galaxy Tab S8 Wi-Fi (gts8wifi, SM8450)
+
+          WARNING: This workflow uses zero-filled placeholder kernel, ramdisk,
+          and device-tree payloads because real payloads are not included in
+          the repository. These files are for build validation only and are
+          NOT bootable device images. Do not flash or boot them.
+
+          To create a usable image, provide the correct kernel, ramdisk, and
+          device tree in blob/Image, blob/ramdisk, and blob/dtb before building.
+          EOF
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: uniloader-gts8wifi-sm8450
+          path: build-artifacts/
+          if-no-files-found: error
+          retention-days: 14
