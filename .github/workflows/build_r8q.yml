@@ -1,0 +1,513 @@
+name: Build Galaxy S20 FE (r8q / SM8250)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_path:
+        description: Optional path to r8q kernel payload (raw Image, compressed Image, zip/7z archive, or Android boot.img; auto-detected if empty)
+        required: false
+        type: string
+        default: ""
+      dtb_path:
+        description: Optional path to sm8250-samsung-r8q.dtb (auto-detected if empty)
+        required: false
+        type: string
+        default: ""
+      ramdisk_path:
+        description: Optional path to ramdisk/initramfs image (auto-detected if empty)
+        required: false
+        type: string
+        default: ""
+      ramdisk_mode:
+        description: Ramdisk handling (auto embeds ramdisk if found, otherwise builds without ramdisk)
+        required: true
+        type: choice
+        options:
+          - "auto"
+          - "no-ramdisk"
+          - "require-ramdisk"
+        default: "auto"
+      boot_header_version:
+        description: Android boot image header version for the outer boot.img (stock r8q uses 2)
+        required: true
+        type: choice
+        options:
+          - "2"
+          - "1"
+          - "3"
+          - "4"
+        default: "2"
+      os_patch_level:
+        description: Android security patch level in YYYY-MM format
+        required: true
+        type: string
+        default: "2026-12"
+      verbose_bootargs:
+        description: Strip quiet and set loglevel=7 in staged DTB bootargs for on-screen kernel logs
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential device-tree-compiler flex \
+            gcc-aarch64-linux-gnu libncurses-dev lz4 p7zip-full python3 zstd
+
+      - name: Stage and validate r8q kernel, DTB, and optional ramdisk
+        id: stage
+        env:
+          INPUT_KERNEL_PATH: ${{ inputs.kernel_path }}
+          INPUT_DTB_PATH: ${{ inputs.dtb_path }}
+          INPUT_RAMDISK_PATH: ${{ inputs.ramdisk_path }}
+          RAMDISK_MODE: ${{ inputs.ramdisk_mode }}
+          VERBOSE_BOOTARGS: ${{ inputs.verbose_bootargs }}
+        run: |
+          set -euo pipefail
+
+          resolve_first() {
+            local explicit="$1"
+            shift
+            if [ -n "$explicit" ]; then
+              if [ -s "$explicit" ]; then
+                echo "$explicit"
+                return 0
+              fi
+              echo "Specified file not found or empty: $explicit" >&2
+              return 1
+            fi
+            for candidate in "$@"; do
+              if [ -s "$candidate" ]; then
+                echo "$candidate"
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          kernel_source=$(resolve_first "$INPUT_KERNEL_PATH" \
+            blob/r8q/Image \
+            blob/r8q/Image.gz \
+            blob/r8q/Image.zip \
+            blob/r8q/Image.7z \
+            blobs/r8q/Image \
+            blobs/r8q/Image.gz \
+            blobs/r8q/Image.zip \
+            blobs/r8q/Image.7z \
+            blob/Image \
+            blob/Image.zip \
+            blobs/Image.zip \
+            Image.7z) || {
+              echo "Missing r8q kernel payload (provide kernel_path or place it in blob/r8q/Image[.zip|.7z] or blob/Image[.zip])" >&2
+              exit 1
+            }
+
+          dtb_source=$(resolve_first "$INPUT_DTB_PATH" \
+            blob/sm8250-samsung-r8q.dtb \
+            blobs/sm8250-samsung-r8q.dtb \
+            blob/r8q/sm8250-samsung-r8q.dtb \
+            blobs/r8q/sm8250-samsung-r8q.dtb \
+            sm8250-samsung-r8q.dtb) || {
+              echo "Missing r8q DTB (provide dtb_path or place sm8250-samsung-r8q.dtb in blob/ or blobs/)" >&2
+              exit 1
+            }
+
+          ramdisk_source=""
+          if [ "$RAMDISK_MODE" != "no-ramdisk" ]; then
+            ramdisk_source=$(resolve_first "$INPUT_RAMDISK_PATH" \
+              blob/r8q/ramdisk \
+              blob/r8q/initramfs.img \
+              blobs/r8q/ramdisk \
+              blobs/r8q/initramfs.img \
+              blob/ramdisk \
+              blob/initramfs.img \
+              blobs/ramdisk \
+              blobs/initramfs.img) || true
+            if [ "$RAMDISK_MODE" = "require-ramdisk" ] && [ -z "$ramdisk_source" ]; then
+              echo "ramdisk_mode is require-ramdisk but no ramdisk image was found" >&2
+              exit 1
+            fi
+          fi
+
+          mkdir -p blob "$RUNNER_TEMP/unpacked-kernel"
+          cp "$dtb_source" blob/dtb
+
+          if [ -n "$ramdisk_source" ]; then
+            if [ "$(realpath "$ramdisk_source")" != "$(realpath -m blob/ramdisk)" ]; then
+              cp "$ramdisk_source" blob/ramdisk
+            fi
+            ramdisk_size=$(stat -c%s blob/ramdisk)
+            # CONFIG_RAMDISK_ENTRY (0xb2000000) to Bank-0 end (0xb9900000) is 121 MiB.
+            if [ "$ramdisk_size" -ge 126877696 ]; then
+              echo "Ramdisk (${ramdisk_size} bytes) exceeds 121 MiB window (0xb2000000..0xb9900000)" >&2
+              exit 1
+            fi
+            use_ramdisk=true
+            echo "Using ramdisk: ${ramdisk_source} (${ramdisk_size} bytes)"
+          else
+            rm -f blob/ramdisk
+            use_ramdisk=false
+            echo "Building without ramdisk (ramdisk_mode=${RAMDISK_MODE})"
+          fi
+
+          # Extract archive if kernel_source is zip/7z; otherwise stage it directly for inspection.
+          case "${kernel_source,,}" in
+            *.zip|*.7z)
+              echo "Extracting kernel archive: ${kernel_source}"
+              7z x "$kernel_source" -o"$RUNNER_TEMP/unpacked-kernel" -y
+              ;;
+            *)
+              cp "$kernel_source" "$RUNNER_TEMP/unpacked-kernel/$(basename "$kernel_source")"
+              ;;
+          esac
+
+          python3 - "$RUNNER_TEMP/unpacked-kernel" "$kernel_source" "$dtb_source" <<'PY'
+          from pathlib import Path
+          import gzip
+          import lzma
+          import shutil
+          import struct
+          import subprocess
+          import sys
+
+          extracted = Path(sys.argv[1])
+          source_name = sys.argv[2]
+          dtb_name = sys.argv[3]
+          candidates = []
+          seen = set()
+
+          def arm64_image(path):
+              size = path.stat().st_size
+              if size < 0x3c:
+                  return None
+              with path.open("rb") as f:
+                  f.seek(0x38)
+                  if f.read(4) == b"ARM\x64":
+                      return path
+              return None
+
+          def add_file(path, label):
+              found = arm64_image(path)
+              if found and found not in seen:
+                  seen.add(found)
+                  candidates.append((found, label))
+
+          for path in extracted.rglob("*"):
+              if not path.is_file():
+                  continue
+              print(f"Inspecting kernel payload: {path.relative_to(extracted)} ({path.stat().st_size} bytes)")
+
+              with path.open("rb") as f:
+                  head = f.read(64)
+
+              if head.startswith(b"\x1f\x8b"):
+                  out = path.with_name(path.name + ".decompressed")
+                  try:
+                      with gzip.open(path, "rb") as src, out.open("wb") as dst:
+                          shutil.copyfileobj(src, dst)
+                      add_file(out, f"gzip decompression of {path.name}")
+                  except Exception as exc:
+                      print(f"Could not decompress {path}: {exc}")
+              elif head.startswith(b"\xfd7zXZ\x00"):
+                  out = path.with_name(path.name + ".decompressed")
+                  try:
+                      with lzma.open(path, "rb") as src, out.open("wb") as dst:
+                          shutil.copyfileobj(src, dst)
+                      add_file(out, f"xz decompression of {path.name}")
+                  except Exception as exc:
+                      print(f"Could not decompress {path}: {exc}")
+              elif head.startswith(b"\x04\x22\x4d\x18") or path.suffix.lower() == ".lz4":
+                  out = path.with_name(path.name + ".decompressed")
+                  try:
+                      subprocess.run(["lz4", "-d", "-f", str(path), str(out)], check=True)
+                      add_file(out, f"lz4 decompression of {path.name}")
+                  except subprocess.CalledProcessError as exc:
+                      print(f"Could not decompress {path}: {exc}")
+              elif head.startswith(b"\x28\xb5\x2f\xfd") or path.suffix.lower() == ".zst":
+                  out = path.with_name(path.name + ".decompressed")
+                  try:
+                      subprocess.run(["zstd", "-d", "-f", str(path), "-o", str(out)], check=True)
+                      add_file(out, f"zstd decompression of {path.name}")
+                  except subprocess.CalledProcessError as exc:
+                      print(f"Could not decompress {path}: {exc}")
+
+              add_file(path, f"direct file {path.name}")
+
+              if head.startswith(b"ANDROID!") and path.stat().st_size >= 64:
+                  data = path.read_bytes()
+                  kernel_size = struct.unpack_from("<I", data, 8)[0]
+                  page_size = struct.unpack_from("<I", data, 36)[0]
+                  offsets = []
+                  if page_size >= 512:
+                      offsets.append(page_size)
+                  offsets.extend((2048, 4096))
+                  for kernel_offset in dict.fromkeys(offsets):
+                      kernel = data[kernel_offset:kernel_offset + kernel_size]
+                      if len(kernel) >= 0x3c and kernel[0x38:0x3c] == b"ARM\x64":
+                          out = path.with_name(path.name + ".kernel")
+                          out.write_bytes(kernel)
+                          add_file(out, f"kernel from Android boot image {path.name}")
+                          break
+
+          if len(candidates) != 1:
+              raise SystemExit(
+                  f"Expected exactly one raw arm64 Linux Image from {source_name}; found {len(candidates)}"
+              )
+          shutil.copyfile(candidates[0][0], "blob/Image")
+
+          dtb = Path("blob/dtb").read_bytes()
+          if len(dtb) < 40 or dtb[:4] != bytes.fromhex("d00dfeed"):
+              raise SystemExit(f"{dtb_name} is not a flattened device tree (missing FDT magic)")
+          print(f"Using kernel {candidates[0][0]} ({candidates[0][0].stat().st_size} bytes) via {candidates[0][1]} and {dtb_name} ({len(dtb)} bytes)")
+          PY
+
+          current_args=$(fdtget blob/dtb /chosen bootargs 2>/dev/null || true)
+          echo "DTB bootargs: ${current_args:-<none>}"
+          if [ "${VERBOSE_BOOTARGS}" = "true" ]; then
+            new_args=$(python3 - "$current_args" <<'PY'
+          import sys
+          tokens = sys.argv[1].split()
+          needs_update = ("quiet" in tokens) or ("loglevel=7" not in tokens) or any(
+              t.startswith("loglevel=") and t != "loglevel=7" for t in tokens
+          )
+          if not needs_update:
+              print(sys.argv[1])
+          else:
+              filtered = [t for t in tokens if t != "quiet" and not t.startswith("loglevel=")]
+              filtered.append("loglevel=7")
+              print(" ".join(filtered))
+          PY
+            )
+            if [ "$new_args" != "$current_args" ]; then
+              fdtput -p -t s blob/dtb /chosen bootargs "$new_args"
+              echo "Updated DTB bootargs: $(fdtget blob/dtb /chosen bootargs)"
+            else
+              echo "DTB bootargs already verbose; leaving blob/dtb unmodified"
+            fi
+          fi
+
+          {
+            echo "kernel_source=${kernel_source}"
+            echo "dtb_source=${dtb_source}"
+            echo "ramdisk_source=${ramdisk_source:-none}"
+            echo "use_ramdisk=${use_ramdisk}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Configure r8q
+        env:
+          USE_RAMDISK: ${{ steps.stage.outputs.use_ramdisk }}
+        run: |
+          set -euo pipefail
+          make ARCH=aarch64 CROSS_COMPILE=aarch64-linux-gnu- r8q_defconfig
+          grep -qx 'CONFIG_SM8250=y' .config
+          grep -qx 'CONFIG_SAMSUNG_R8Q=y' .config
+          if [ "$USE_RAMDISK" != "true" ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          cfg = Path(".config").read_text().splitlines()
+          out = []
+          for line in cfg:
+              if line.startswith(("CONFIG_RAMDISK_PATH=", "CONFIG_RAMDISK_NO_COPY=", "# CONFIG_RAMDISK_NO_COPY", "CONFIG_LIBFDT=", "# CONFIG_LIBFDT", "CONFIG_FDT_BUF_SIZE=", "CONFIG_FDT_BUF_ADDR=")):
+                  continue
+              out.append(line)
+          out.extend([
+              'CONFIG_RAMDISK_PATH="/dev/null"',
+              "CONFIG_RAMDISK_NO_COPY=y",
+              "# CONFIG_LIBFDT is not set",
+          ])
+          Path(".config").write_text("\n".join(out) + "\n")
+          PY
+            make ARCH=aarch64 CROSS_COMPILE=aarch64-linux-gnu- oldnoconfig
+            grep -qx 'CONFIG_RAMDISK_NO_COPY=y' .config
+            grep -qx 'CONFIG_RAMDISK_PATH="/dev/null"' .config
+            grep -qx '# CONFIG_LIBFDT is not set' .config
+          else
+            grep -qx 'CONFIG_LIBFDT=y' .config
+            grep -qx '# CONFIG_RAMDISK_NO_COPY is not set' .config
+          fi
+
+      - name: Build and verify uniLoader for r8q
+        env:
+          USE_RAMDISK: ${{ steps.stage.outputs.use_ramdisk }}
+        run: |
+          set -euo pipefail
+          make ARCH=aarch64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)"
+          uniloader_size=$(stat -c%s uniLoader)
+          echo "Built uniLoader (${uniloader_size} bytes)"
+          # CONFIG_TEXT_BASE (0xa8000000) to Samsung TIMA (0xb0100000) is 129 MiB.
+          if [ "$uniloader_size" -ge 135266304 ]; then
+            echo "uniLoader (${uniloader_size} bytes) exceeds 129 MiB window before 0xb0100000" >&2
+            exit 1
+          fi
+          python3 - "$USE_RAMDISK" <<'PY'
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          use_ramdisk = sys.argv[1] == "true"
+          syms = {}
+          out = subprocess.check_output(["aarch64-linux-gnu-nm", "uniLoader.o"], text=True)
+          for line in out.splitlines():
+              parts = line.split()
+              if len(parts) >= 3:
+                  syms[parts[2]] = int(parts[0], 16)
+
+          base = syms["_reloc_start"]
+          reloc_size = syms["_reloc_size"]
+          if base != 0xa8000000:
+              raise SystemExit(f"Unexpected _reloc_start: {hex(base)} (expected 0xa8000000)")
+          if reloc_size >= 135266304:
+              raise SystemExit(f"_reloc_size ({reloc_size} bytes) exceeds 129 MiB window before 0xb0100000")
+
+          if use_ramdisk:
+              if "ramdisk" not in syms or syms.get("ramdisk_size", 0) <= 0:
+                  raise SystemExit("Expected embedded ramdisk symbol in uniLoader.o")
+              if "ramdisk_handler_patch_dtb" not in syms:
+                  raise SystemExit("Expected ramdisk_handler_patch_dtb symbol in uniLoader.o")
+          else:
+              if "ramdisk" in syms:
+                  raise SystemExit("Unexpected embedded ramdisk symbol found in uniLoader.o")
+              if syms.get("ramdisk_size", -1) != 0:
+                  raise SystemExit(f"Expected no ramdisk, got {syms.get('ramdisk_size')} bytes")
+              if "ramdisk_handler_patch_dtb" in syms:
+                  raise SystemExit("Unexpected ramdisk_handler_patch_dtb symbol found in uniLoader.o")
+
+          dtb_off = syms["dtb"] - base
+          krnl_off = syms["kernel"] - base
+          data = Path("uniLoader").read_bytes()
+          staged_dtb = Path("blob/dtb").read_bytes()
+          if data[0x38:0x3c] != b"ARM\x64":
+              raise SystemExit("uniLoader missing outer ARM64 Linux header magic!")
+          if data[dtb_off:dtb_off + 4] != bytes.fromhex("d00dfeed"):
+              raise SystemExit(f"Embedded DTB at offset {hex(dtb_off)} missing FDT magic!")
+          if data[dtb_off:dtb_off + len(staged_dtb)] != staged_dtb:
+              raise SystemExit("Embedded DTB bytes do not match blob/dtb!")
+          if data[krnl_off + 0x38:krnl_off + 0x3c] != b"ARM\x64":
+              raise SystemExit(f"Embedded kernel at offset {hex(krnl_off)} missing ARM64 magic!")
+          print(
+              f"Verified r8q uniLoader: _reloc_start={hex(base)}, _reloc_size={hex(reloc_size)} ({reloc_size} bytes), "
+              f"kernel@{hex(krnl_off)}, dtb@{hex(dtb_off)}, ramdisk_size={syms.get('ramdisk_size', 0)}"
+          )
+          PY
+
+      - name: Package Android boot image
+        env:
+          HEADER_VERSION: ${{ inputs.boot_header_version }}
+          OS_PATCH_LEVEL: ${{ inputs.os_patch_level }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$OS_PATCH_LEVEL" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]]; then
+            echo "OS patch level must be YYYY-MM (for example 2026-12)" >&2
+            exit 1
+          fi
+
+          git clone --depth 1 https://android.googlesource.com/platform/system/tools/mkbootimg "$RUNNER_TEMP/mkbootimg-src"
+          case "$HEADER_VERSION" in
+            2)
+              python3 "$RUNNER_TEMP/mkbootimg-src/mkbootimg.py" \
+                --kernel uniLoader \
+                --dtb blob/dtb \
+                --header_version 2 \
+                --base 0x00000000 \
+                --pagesize 4096 \
+                --ramdisk_offset 0x02000000 \
+                --tags_offset 0x01e00000 \
+                --os_version 0.0.0 \
+                --os_patch_level "$OS_PATCH_LEVEL" \
+                --output boot.img
+              ;;
+            1)
+              cat uniLoader.gz blob/dtb > "$RUNNER_TEMP/uniLoader.gz-dtb"
+              python3 "$RUNNER_TEMP/mkbootimg-src/mkbootimg.py" \
+                --kernel "$RUNNER_TEMP/uniLoader.gz-dtb" \
+                --header_version 1 \
+                --base 0x00000000 \
+                --pagesize 4096 \
+                --ramdisk_offset 0x02000000 \
+                --tags_offset 0x01e00000 \
+                --os_version 0.0.0 \
+                --os_patch_level "$OS_PATCH_LEVEL" \
+                --output boot.img
+              ;;
+            3|4)
+              python3 "$RUNNER_TEMP/mkbootimg-src/mkbootimg.py" \
+                --kernel uniLoader \
+                --header_version "$HEADER_VERSION" \
+                --pagesize 4096 \
+                --os_version 0.0.0 \
+                --os_patch_level "$OS_PATCH_LEVEL" \
+                --output boot.img
+              ;;
+          esac
+
+          test -s boot.img
+          boot_size=$(stat -c%s boot.img)
+          # Stock r8q boot partition size is 64 MiB (67108864 bytes).
+          if [ "$boot_size" -gt 67108864 ]; then
+            echo "::warning::boot.img (${boot_size} bytes) exceeds stock r8q 64 MiB boot partition (67108864 bytes)"
+          fi
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+
+          hdr = Path("boot.img").read_bytes()[:44]
+          if hdr[:8] != b"ANDROID!":
+              raise SystemExit("boot.img is missing the Android boot image magic")
+          kernel_size, ramdisk_size = struct.unpack_from("<II", hdr, 8)
+          header_version = struct.unpack_from("<I", hdr, 40)[0]
+          print(f"Verified boot.img (v{header_version}): kernel_size={kernel_size}, ramdisk_size={ramdisk_size}")
+          PY
+
+      - name: Collect build outputs and usage notes
+        env:
+          KERNEL_SOURCE: ${{ steps.stage.outputs.kernel_source }}
+          DTB_SOURCE: ${{ steps.stage.outputs.dtb_source }}
+          RAMDISK_SOURCE: ${{ steps.stage.outputs.ramdisk_source }}
+          USE_RAMDISK: ${{ steps.stage.outputs.use_ramdisk }}
+          HEADER_VERSION: ${{ inputs.boot_header_version }}
+        run: |
+          mkdir -p build-artifacts
+          cp boot.img uniLoader blob/dtb build-artifacts/
+          if [ -f uniLoader.gz ]; then cp uniLoader.gz build-artifacts/; fi
+          if [ "$USE_RAMDISK" = "true" ] && [ -f blob/ramdisk ]; then cp blob/ramdisk build-artifacts/; fi
+          cat > build-artifacts/README.txt <<EOF
+          Target: Samsung Galaxy S20 FE Snapdragon (r8q / SM8250)
+
+          This build embeds:
+          - Kernel: raw ARM64 Linux Image extracted from ${KERNEL_SOURCE}
+          - DTB: ${DTB_SOURCE}
+          - Ramdisk: ${RAMDISK_SOURCE} (embedded=${USE_RAMDISK})
+
+          Memory map (r8q_defconfig):
+          - SimpleFB:       0x9c000000 (1080x2400 ARGB8888, scale 2)
+          - TEXT_BASE:      0xa8000000
+          - RAMDISK_ENTRY:  0xb2000000
+          - PAYLOAD_ENTRY:  0xc0000000
+
+          Outputs:
+          - boot.img: Android boot image container (header v${HEADER_VERSION}) with uniLoader as its kernel
+          - uniLoader / uniLoader.gz: raw and gzip-compressed uniLoader binaries
+          - dtb: staged device tree blob included for inspection
+
+          Verify partition format, firmware compatibility, and unlock requirements
+          before flashing.
+          EOF
+
+      - name: Upload boot image artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: r8q-boot-image-sm8250
+          path: build-artifacts/
+          if-no-files-found: error
+          retention-days: 14

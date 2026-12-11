@@ -366,6 +366,14 @@ menu "Device Support"
 		help
 		  Say Y if you want to include support for Samsung Galaxy S22
 
+	config SAMSUNG_R8Q
+		bool "Support for Samsung Galaxy S20 FE (Snapdragon)"
+		default n
+		depends on SM8250
+		help
+		  Say Y if you want to include support for Samsung Galaxy S20 FE
+		  (Snapdragon / SM8250)
+
 	config SAMSUNG_R8S
 		bool "Support for Samsung Galaxy S20 FE"
 		default n

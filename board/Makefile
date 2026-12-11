@@ -50,6 +50,7 @@ lib-$(CONFIG_SAMSUNG_M31) += samsung/board-m31.o
 lib-$(CONFIG_SAMSUNG_NOBLELTE) += samsung/board-noblelte.o
 lib-$(CONFIG_SAMSUNG_ON7XELTE) += samsung/board-on7xelte.o
 lib-$(CONFIG_SAMSUNG_R0Q) += samsung/board-r0q.o
+lib-$(CONFIG_SAMSUNG_R8Q) += samsung/board-r8q.o
 lib-$(CONFIG_SAMSUNG_R8S) += samsung/board-r8s.o
 lib-$(CONFIG_SAMSUNG_STARLTE) += samsung/board-starlte.o
 lib-$(CONFIG_SAMSUNG_X1S) += samsung/board-x1s.o
