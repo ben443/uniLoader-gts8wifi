@@ -29,6 +29,11 @@ int ramdisk_handler_patch_dtb(const void *fdt, void *buf, int bufsize)
 		return dtb_chosen_offset;
 	}
 
+#ifdef CONFIG_RAMDISK_NO_COPY
+	if ((unsigned long)&ramdisk_size == 0)
+		return 0;
+#endif
+
 	printk(KERN_INFO, "adding linux,initrd-start...\n");
 #ifdef __aarch64__
 	ret = fdt_setprop_u64(buf, dtb_chosen_offset, "linux,initrd-start", (uint64_t)CONFIG_RAMDISK_ENTRY);
