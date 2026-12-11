@@ -39,19 +39,27 @@ jobs:
             bc bison build-essential device-tree-compiler flex \
             gcc-aarch64-linux-gnu libncurses-dev lz4 p7zip-full python3 zstd
 
-      - name: Extract and validate repository kernel and DTB
+      - name: Extract and validate repository kernel and blob DTB
         env:
           VERBOSE_BOOTARGS: ${{ inputs.verbose_bootargs }}
         run: |
           set -euo pipefail
-          test -s Image.7z || { echo "Missing root-level Image.7z" >&2; exit 1; }
-          test -s sm8450-samsung-gts8wifi.dtb || { echo "Missing root-level gts8wifi DTB" >&2; exit 1; }
+          if [ -s blob/Image.zip ]; then
+            kernel_archive=blob/Image.zip
+          elif [ -s Image.7z ]; then
+            kernel_archive=Image.7z
+          else
+            echo "Missing kernel archive (expected blob/Image.zip or Image.7z)" >&2
+            exit 1
+          fi
+          test -s blob/sm8450-samsung-gts8wifi.dtb || { echo "Missing blob/sm8450-samsung-gts8wifi.dtb" >&2; exit 1; }
 
-          mkdir -p blobs "$RUNNER_TEMP/unpacked-kernel"
-          7z x Image.7z -o"$RUNNER_TEMP/unpacked-kernel" -y
-          cp sm8450-samsung-gts8wifi.dtb blobs/dtb
+          mkdir -p blob "$RUNNER_TEMP/unpacked-kernel"
+          echo "Extracting kernel from ${kernel_archive}"
+          7z x "$kernel_archive" -o"$RUNNER_TEMP/unpacked-kernel" -y
+          cp blob/sm8450-samsung-gts8wifi.dtb blob/dtb
 
-          python3 - "$RUNNER_TEMP/unpacked-kernel" <<'PY'
+          python3 - "$RUNNER_TEMP/unpacked-kernel" "$kernel_archive" <<'PY'
           from pathlib import Path
           import gzip
           import lzma
@@ -61,6 +69,7 @@ jobs:
           import sys
 
           extracted = Path(sys.argv[1])
+          archive_name = sys.argv[2]
           candidates = []
           seen = set()
 
@@ -141,35 +150,50 @@ jobs:
 
           if len(candidates) != 1:
               raise SystemExit(
-                  f"Expected exactly one raw arm64 Linux Image in Image.7z; found {len(candidates)}"
+                  f"Expected exactly one raw arm64 Linux Image in {archive_name}; found {len(candidates)}"
               )
           shutil.copyfile(candidates[0][0], "blob/Image")
 
-          dtb = Path("blobs/dtb").read_bytes()
+          dtb = Path("blob/dtb").read_bytes()
           if len(dtb) < 40 or dtb[:4] != bytes.fromhex("d00dfeed"):
-              raise SystemExit("sm8450-samsung-gts8wifi.dtb is not a flattened device tree (missing FDT magic)")
-          print(f"Using kernel {candidates[0][0]} ({candidates[0][0].stat().st_size} bytes) via {candidates[0][1]} and gts8wifi DTB ({len(dtb)} bytes)")
+              raise SystemExit("blob/sm8450-samsung-gts8wifi.dtb is not a flattened device tree (missing FDT magic)")
+          print(f"Using kernel {candidates[0][0]} ({candidates[0][0].stat().st_size} bytes) via {candidates[0][1]} and blob/sm8450-samsung-gts8wifi.dtb ({len(dtb)} bytes)")
           PY
 
+          current_args=$(fdtget blob/dtb /chosen bootargs)
+          echo "DTB bootargs: $current_args"
           if [ "${VERBOSE_BOOTARGS}" = "true" ]; then
-            current_args=$(fdtget blobs/dtb /chosen bootargs)
             new_args=$(python3 - "$current_args" <<'PY'
           import sys
           tokens = sys.argv[1].split()
-          filtered = [t for t in tokens if t != "quiet" and not t.startswith("loglevel=")]
-          filtered.append("loglevel=7")
-          print(" ".join(filtered))
+          needs_update = ("quiet" in tokens) or ("loglevel=7" not in tokens) or any(
+              t.startswith("loglevel=") and t != "loglevel=7" for t in tokens
+          )
+          if not needs_update:
+              print(sys.argv[1])
+          else:
+              filtered = [t for t in tokens if t != "quiet" and not t.startswith("loglevel=")]
+              filtered.append("loglevel=7")
+              print(" ".join(filtered))
           PY
             )
-            fdtput -t s blobs/dtb /chosen bootargs "$new_args"
-            echo "Original DTB bootargs: $current_args"
-            echo "Updated DTB bootargs:  $(fdtget blobs/dtb /chosen bootargs)"
+            if [ "$new_args" != "$current_args" ]; then
+              fdtput -t s blob/dtb /chosen bootargs "$new_args"
+              echo "Updated DTB bootargs: $(fdtget blob/dtb /chosen bootargs)"
+            else
+              echo "DTB bootargs already verbose; leaving blob/dtb unmodified"
+            fi
           fi
 
       - name: Configure gts8wifi
-        run: make ARCH=aarch64 CROSS_COMPILE=aarch64-linux-gnu- gts8wifi_defconfig
+        run: |
+          set -euo pipefail
+          make ARCH=aarch64 CROSS_COMPILE=aarch64-linux-gnu- gts8wifi_defconfig
+          grep -qx 'CONFIG_RAMDISK_NO_COPY=y' .config
+          grep -qx 'CONFIG_RAMDISK_PATH="/dev/null"' .config
+          grep -qx '# CONFIG_LIBFDT is not set' .config
 
-      - name: Build uniLoader with kernel and DTB only
+      - name: Build uniLoader with kernel and blob DTB (no ramdisk)
         run: |
           set -euo pipefail
           make ARCH=aarch64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)"
@@ -180,7 +204,7 @@ jobs:
             echo "uniLoader (${uniloader_size} bytes) exceeds 42 MiB window before 0x83e00000" >&2
             exit 1
           fi
-          # Verify embedded DTB symbol points to a valid FDT header (0xd00dfeed).
+          # Verify embedded kernel, embedded blob DTB, and absence of any ramdisk.
           python3 - <<'PY'
           import subprocess
           from pathlib import Path
@@ -194,22 +218,29 @@ jobs:
 
           base = syms["_reloc_start"]
           reloc_size = syms["_reloc_size"]
-          ramdisk_size = syms["ramdisk_size"]
-          if ramdisk_size != 0:
-              raise SystemExit(f"Expected no ramdisk, got {ramdisk_size} bytes")
           if reloc_size >= 44040192:
               raise SystemExit(f"_reloc_size ({reloc_size} bytes) exceeds 42 MiB window before 0x83e00000")
+          if "ramdisk" in syms:
+              raise SystemExit("Unexpected embedded ramdisk symbol found in uniLoader.o")
+          if syms.get("ramdisk_size", -1) != 0:
+              raise SystemExit(f"Expected no ramdisk, got {syms.get('ramdisk_size')} bytes")
+          if "ramdisk_handler_patch_dtb" in syms:
+              raise SystemExit("Unexpected ramdisk_handler_patch_dtb symbol found in uniLoader.o")
+
           dtb_off = syms["dtb"] - base
           krnl_off = syms["kernel"] - base
           data = Path("uniLoader").read_bytes()
+          staged_dtb = Path("blob/dtb").read_bytes()
           if data[dtb_off:dtb_off + 4] != bytes.fromhex("d00dfeed"):
               raise SystemExit(f"Embedded DTB at offset {hex(dtb_off)} missing FDT magic!")
+          if data[dtb_off:dtb_off + len(staged_dtb)] != staged_dtb:
+              raise SystemExit("Embedded DTB bytes do not match blob/dtb!")
           if data[krnl_off + 0x38:krnl_off + 0x3c] != b"ARM\x64":
               raise SystemExit(f"Embedded kernel at offset {hex(krnl_off)} missing ARM64 magic!")
-          print(f"Verified embedded kernel at {hex(krnl_off)}, DTB at {hex(dtb_off)}, _reloc_size={hex(reloc_size)} ({reloc_size} bytes)")
+          print(f"Verified embedded kernel at {hex(krnl_off)}, blob DTB at {hex(dtb_off)}, no ramdisk, _reloc_size={hex(reloc_size)} ({reloc_size} bytes)")
           PY
 
-      - name: Package Android boot image
+      - name: Package Android boot image (no ramdisk)
         env:
           HEADER_VERSION: ${{ inputs.boot_header_version }}
           OS_PATCH_LEVEL: ${{ inputs.os_patch_level }}
@@ -233,33 +264,33 @@ jobs:
           import struct
           from pathlib import Path
 
-          image = Path("boot.img").read_bytes()
-          if image[:8] != b"ANDROID!":
+          hdr = Path("boot.img").read_bytes()[:44]
+          if hdr[:8] != b"ANDROID!":
               raise SystemExit("boot.img is missing the Android boot image magic")
-          ramdisk_size = struct.unpack_from("<I", image, 12)[0]
+          kernel_size, ramdisk_size = struct.unpack_from("<II", hdr, 8)
+          header_version = struct.unpack_from("<I", hdr, 40)[0]
           if ramdisk_size != 0:
               raise SystemExit(f"Expected no boot image ramdisk, got {ramdisk_size} bytes")
-          print("Verified boot.img contains no ramdisk")
+          print(f"Verified boot.img (v{header_version}): kernel_size={kernel_size}, ramdisk_size={ramdisk_size}")
           PY
 
       - name: Collect build outputs and usage notes
         run: |
-          mkdir -p build-artifacts/blobs
-          cp boot.img uniLoader build-artifacts/
-          cp blobs/dtb build-artifacts/blobs/
+          mkdir -p build-artifacts
+          cp boot.img uniLoader blob/dtb build-artifacts/
           if [ -f uniLoader.gz ]; then cp uniLoader.gz build-artifacts/; fi
           cat > build-artifacts/README.txt <<'EOF'
           Target: Samsung Galaxy Tab S8 Wi-Fi (gts8wifi / SM8450)
 
           This build embeds:
-          - Kernel: raw ARM64 Linux Image extracted from Image.7z
-          - DTB: sm8450-samsung-gts8wifi.dtb (with optional verbose bootargs)
-          - Ramdisk: none
+          - Kernel: raw ARM64 Linux Image extracted from blob/Image.zip (or Image.7z)
+          - DTB: blob/sm8450-samsung-gts8wifi.dtb
+          - Ramdisk: none (CONFIG_RAMDISK_NO_COPY=y, CONFIG_LIBFDT disabled, boot.img ramdisk_size=0)
 
           Outputs:
-          - boot.img: Android boot image container with uniLoader as its kernel
+          - boot.img: Android boot image container with uniLoader as its kernel and no ramdisk
           - uniLoader / uniLoader.gz: raw and gzip-compressed uniLoader binaries
-          - blobs/dtb: staged device tree included for inspection
+          - dtb: staged device tree blob included for inspection
 
           Verify partition format, firmware compatibility, and unlock requirements
           before flashing.

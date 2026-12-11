@@ -19,7 +19,5 @@ include/config
 boot.img
 blob/Image
 blob/dtb
-blobs/Image
-blobs/dtb
 drivers/*.a
 blob/ramdisk
